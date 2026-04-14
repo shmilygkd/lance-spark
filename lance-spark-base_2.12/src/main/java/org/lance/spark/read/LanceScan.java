@@ -48,6 +48,7 @@ import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -79,6 +80,12 @@ public class LanceScan
    * fragment-level pruning in {@link #planInputPartitions()}.
    */
   private final java.util.Map<String, List<ZoneStats>> zonemapStats;
+
+  /**
+   * Pre-computed surviving fragment IDs from zonemap pruning in LanceScanBuilder. When non-null,
+   * {@link #pruneByZonemapStats} skips re-computing and uses these directly.
+   */
+  private final Set<Integer> cachedSurvivingFragmentIds;
 
   /** Number of partitions after pruning, set during {@link #planInputPartitions()}. */
   private transient int numPartitions = -1;
@@ -112,6 +119,7 @@ public class LanceScan
       Filter[] pushedFilters,
       LanceStatistics statistics,
       java.util.Map<String, List<ZoneStats>> zonemapStats,
+      Set<Integer> survivingFragmentIds,
       ZonemapFragmentPruner.PartitionInfo partitionInfo,
       java.util.Map<String, String> initialStorageOptions,
       String namespaceImpl,
@@ -127,6 +135,7 @@ public class LanceScan
         pushedFilters != null ? Arrays.copyOf(pushedFilters, pushedFilters.length) : new Filter[0];
     this.statistics = statistics;
     this.zonemapStats = zonemapStats != null ? zonemapStats : Collections.emptyMap();
+    this.cachedSurvivingFragmentIds = survivingFragmentIds;
     this.partitionInfo = partitionInfo;
     this.initialStorageOptions = initialStorageOptions;
     this.namespaceImpl = namespaceImpl;
@@ -319,24 +328,26 @@ public class LanceScan
    * predicate are skipped entirely, avoiding fragment opens, scan setup, and task scheduling.
    */
   private List<LanceSplit> pruneByZonemapStats(List<LanceSplit> allSplits) {
-    if (zonemapStats.isEmpty()) {
+    // Use cached result from LanceScanBuilder if available, otherwise compute.
+    Set<Integer> allowedIds;
+    if (cachedSurvivingFragmentIds != null) {
+      allowedIds = cachedSurvivingFragmentIds;
+    } else if (!zonemapStats.isEmpty()) {
+      allowedIds = ZonemapFragmentPruner.pruneFragments(pushedFilters, zonemapStats).orElse(null);
+    } else {
       return allSplits;
     }
 
-    java.util.Optional<Set<Integer>> targetFragmentIds =
-        ZonemapFragmentPruner.pruneFragments(pushedFilters, zonemapStats);
-    if (!targetFragmentIds.isPresent()) {
+    if (allowedIds == null) {
       return allSplits;
     }
-
-    Set<Integer> allowedIds = targetFragmentIds.get();
     List<LanceSplit> pruned =
         allSplits.stream()
             .filter(split -> split.getFragments().stream().anyMatch(allowedIds::contains))
             .collect(Collectors.toList());
 
     if (pruned.size() < allSplits.size()) {
-      LOG.info(
+      LOG.debug(
           "Zonemap pruning: {} of {} splits retained," + " allowed fragment IDs: {}",
           pruned.size(),
           allSplits.size(),
@@ -401,6 +412,84 @@ public class LanceScan
   @Override
   public Statistics estimateStatistics() {
     return statistics;
+  }
+
+  /**
+   * Required for Spark's ReusedExchange: {@code BatchScanExec.equals()} compares {@code batch}
+   * objects, which delegate to this method since LanceScan implements Batch.
+   *
+   * <p>Excludes {@code scanId} (per-instance tracing UUID, not scan identity).
+   */
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (o == null || getClass() != o.getClass()) {
+      return false;
+    }
+    LanceScan that = (LanceScan) o;
+    return Objects.equals(schema, that.schema)
+        && Objects.equals(readOptions, that.readOptions)
+        && Objects.equals(whereConditions, that.whereConditions)
+        && Objects.equals(limit, that.limit)
+        && Objects.equals(offset, that.offset)
+        && Objects.equals(topNSortOrders.toString(), that.topNSortOrders.toString())
+        && aggregationEquals(pushedAggregation, that.pushedAggregation)
+        && equivalentFilters(pushedFilters, that.pushedFilters);
+  }
+
+  @Override
+  public int hashCode() {
+    int result =
+        Objects.hash(
+            schema, readOptions, whereConditions, limit, offset, topNSortOrders.toString());
+    result = 31 * result + Arrays.hashCode(sortedByHash(pushedFilters));
+    result = 31 * result + aggregationHashCode(pushedAggregation);
+    return result;
+  }
+
+  /**
+   * Compares two Optional&lt;Aggregation&gt; by value. {@code Aggregation}'s auto-generated {@code
+   * equals()} uses reference identity for its array components, so we sort by hashCode and compare
+   * element-wise — following {@code AggregatePushDownUtils.equivalentAggregations()}.
+   */
+  private static boolean aggregationEquals(Optional<Aggregation> a, Optional<Aggregation> b) {
+    if (a.isPresent() != b.isPresent()) {
+      return false;
+    }
+    if (!a.isPresent()) {
+      return true;
+    }
+    Aggregation agg1 = a.get();
+    Aggregation agg2 = b.get();
+    return Arrays.equals(
+            sortedByHash(agg1.aggregateExpressions()), sortedByHash(agg2.aggregateExpressions()))
+        && Arrays.equals(
+            sortedByHash(agg1.groupByExpressions()), sortedByHash(agg2.groupByExpressions()));
+  }
+
+  private static int aggregationHashCode(Optional<Aggregation> agg) {
+    if (!agg.isPresent()) {
+      return 0;
+    }
+    return Objects.hash(
+        Arrays.hashCode(sortedByHash(agg.get().aggregateExpressions())),
+        Arrays.hashCode(sortedByHash(agg.get().groupByExpressions())));
+  }
+
+  /**
+   * Returns whether two filter arrays are equivalent regardless of order. Follows Spark's {@code
+   * FileScan.equivalentFilters()}: sort by hashCode, then compare element-wise.
+   */
+  private static boolean equivalentFilters(Filter[] a, Filter[] b) {
+    return Arrays.equals(sortedByHash(a), sortedByHash(b));
+  }
+
+  private static <T> T[] sortedByHash(T[] arr) {
+    T[] copy = Arrays.copyOf(arr, arr.length);
+    Arrays.sort(copy, (x, y) -> Integer.compare(x.hashCode(), y.hashCode()));
+    return copy;
   }
 
   private static class LanceReaderFactory implements PartitionReaderFactory {
